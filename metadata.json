@@ -1,0 +1,6 @@
+{
+  "name": "MINDUP",
+  "description": "Think Fast. Play Smart. Level Up. Competitive math, memory, logic, and real-time 1v1 brain gaming platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
