@@ -12,13 +12,20 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import type { Socket } from 'socket.io-client';
-import { apiFetch } from '../lib/api.ts';
+import { apiFetch, getAuthToken } from '../lib/api.ts';
 import { isSoundMuted, setSoundMuted, sfxCorrect, sfxTap, sfxVictory, sfxWrong } from '../lib/sound.ts';
 import { getGameBySlug } from '../shared/catalog.ts';
-import { computeOptimalNimMove, safeEvaluateExpression } from '../shared/gameEngine.ts';
+import {
+  computeOptimalNimMove,
+  computeScoreBreakdown,
+  safeEvaluateExpression,
+  validateAnswer,
+} from '../shared/gameEngine.ts';
+import { recordLocalMatchCompletion } from '../shared/localPlayer.ts';
 import type {
   AuthUserDTO,
   Difficulty,
+  GeneratedQuestionPair,
   MatchMode,
   PublicQuestion,
 } from '../shared/types.ts';
@@ -30,6 +37,8 @@ export interface ActiveMatchContext {
   difficulty: Difficulty;
   mode: MatchMode;
   questions: PublicQuestion[];
+  localPairs?: GeneratedQuestionPair[];
+  isLocalOnly?: boolean;
   inviteCode?: string | null;
   livePlayers?: { userId: string; displayName: string; score: number; answered: number; ready: boolean }[];
   socket?: Socket | null;
@@ -99,6 +108,9 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
   const [nimSelectedPile, setNimSelectedPile] = useState<number>(0);
 
   const roundStartRef = useRef<number>(Date.now());
+  const maxStreakRef = useRef<number>(0);
+  const responseTimesRef = useRef<number[]>([]);
+  const statsRef = useRef({ correct: 0, wrong: 0, timeout: 0 });
   const question = match.questions[roundIdx] ?? null;
 
   // Initialize game-specific round state
@@ -223,6 +235,112 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
   }, [question?.id, result, busy, countdown, flashPhase]);
 
   const finishCurrentMatch = async (sparringWon?: boolean) => {
+    const won = sparringWon ?? true;
+    const { correct: cCount, wrong: wCount, timeout: tCount } = statsRef.current;
+    const avgMs =
+      responseTimesRef.current.length > 0
+        ? Math.round(responseTimesRef.current.reduce((a, b) => a + b, 0) / responseTimesRef.current.length)
+        : 0;
+    const useCloudAuth = Boolean(getAuthToken()) && !match.isLocalOnly;
+
+    if (!useCloudAuth) {
+      const config = game?.scoringConfig ?? {
+        correct: 100,
+        wrong: 0,
+        timeout: 0,
+        completionBonus: 50,
+        maxAccuracyBonus: 50,
+        maxStreakBonus: 50,
+      };
+      const localBreakdown = computeScoreBreakdown({
+        config,
+        correctCount: cCount,
+        wrongCount: wCount,
+        timeoutCount: tCount,
+        totalRounds: match.questions.length,
+        maxStreak: maxStreakRef.current,
+        responseTimesMs: responseTimesRef.current,
+        completed: true,
+        won,
+      });
+
+      let serverBreakdown = localBreakdown;
+      if (!match.isLocalOnly) {
+        try {
+          const res = await apiFetch<{
+            players: Array<{
+              score: number;
+              accuracyPct: number;
+              avgResponseMs: number;
+              ratingDelta: number;
+              xpEarned: number;
+              coinsEarned: number;
+            }>;
+          }>(`/matches/${match.matchId}/finish`, {
+            method: 'POST',
+            body: JSON.stringify({
+              sparringWon: won,
+              correctCount: cCount,
+              wrongCount: wCount,
+              timeoutCount: tCount,
+              maxStreak: maxStreakRef.current,
+              avgResponseMs: avgMs || 1500,
+            }),
+          });
+          const me = res.players?.[0];
+          if (me) {
+            serverBreakdown = {
+              ...localBreakdown,
+              totalScore: me.score,
+              accuracyPct: me.accuracyPct,
+              avgResponseMs: me.avgResponseMs,
+              xpEarned: me.xpEarned,
+              coinsEarned: me.coinsEarned,
+            };
+          }
+        } catch {
+          // Use local computed breakdown cleanly
+        }
+      }
+
+      const ratingDelta = match.mode === 'sparring' ? (won ? 14 : -8) : 0;
+      const updatedStore = recordLocalMatchCompletion({
+        gameSlug: match.gameSlug,
+        difficulty: match.difficulty,
+        mode: match.mode,
+        score: serverBreakdown.totalScore,
+        correctCount: cCount,
+        wrongCount: wCount,
+        timeoutCount: tCount,
+        accuracyPct: serverBreakdown.accuracyPct,
+        avgResponseMs: serverBreakdown.avgResponseMs,
+        xpEarned: serverBreakdown.xpEarned,
+        coinsEarned: serverBreakdown.coinsEarned,
+        won,
+        ratingDelta,
+      });
+      onUserUpdated(updatedStore.user);
+      sfxVictory();
+      setResult({
+        gameSlug: match.gameSlug,
+        difficulty: match.difficulty,
+        mode: match.mode,
+        score: serverBreakdown.totalScore,
+        correctCount: cCount,
+        wrongCount: wCount,
+        timeoutCount: tCount,
+        accuracyPct: serverBreakdown.accuracyPct,
+        avgResponseMs: serverBreakdown.avgResponseMs,
+        ratingDelta,
+        xpEarned: serverBreakdown.xpEarned,
+        coinsEarned: serverBreakdown.coinsEarned,
+        won,
+        opponentName: match.mode === 'sparring' ? 'MINDUP Practice Bot' : undefined,
+        opponentScore: match.mode === 'sparring' ? botScore : undefined,
+      });
+      return;
+    }
+
     try {
       const res = await apiFetch<{
         match: { winnerId?: string | null };
@@ -260,7 +378,7 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
         ratingDelta: me?.ratingDelta ?? 0,
         xpEarned: me?.xpEarned ?? 40,
         coinsEarned: me?.coinsEarned ?? 20,
-        won: sparringWon ?? true,
+        won,
         opponentName: match.mode === 'sparring' ? 'MINDUP Practice Bot' : undefined,
         opponentScore: match.mode === 'sparring' ? botScore : undefined,
       });
@@ -273,6 +391,7 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
     if (busy || !question || result) return;
     setBusy(true);
     const responseMs = Math.max(80, Date.now() - roundStartRef.current);
+    responseTimesRef.current.push(responseMs);
 
     if (isLiveMulti && match.socket) {
       match.socket.emit('answer:submit', {
@@ -286,15 +405,25 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
         match.socket?.off('answer:result', waitHandler);
         if (res.isCorrect) {
           sfxCorrect();
+          statsRef.current.correct += 1;
           setCorrectCount((c) => c + 1);
-          setStreak((s) => s + 1);
+          setStreak((s) => {
+            const ns = s + 1;
+            maxStreakRef.current = Math.max(maxStreakRef.current, ns);
+            return ns;
+          });
           setScore((sc) => sc + res.pointsAwarded);
           setFeedback({ ok: true, label: `+${res.pointsAwarded}` });
         } else {
           sfxWrong();
           setStreak(0);
-          if (answer === '__TIMEOUT__') setTimeoutCount((t) => t + 1);
-          else setWrongCount((w) => w + 1);
+          if (answer === '__TIMEOUT__') {
+            statsRef.current.timeout += 1;
+            setTimeoutCount((t) => t + 1);
+          } else {
+            statsRef.current.wrong += 1;
+            setWrongCount((w) => w + 1);
+          }
           setFeedback({ ok: false, label: answer === '__TIMEOUT__' ? 'Time up' : `Answer: ${res.correctValue}` });
         }
         setTimeout(() => {
@@ -309,27 +438,68 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
     }
 
     try {
-      const res = await apiFetch<{
+      let res: {
         isCorrect: boolean;
         pointsAwarded: number;
         correctValue: string;
         breakdown?: { totalScore: number };
-      }>(`/matches/${match.matchId}/submit`, {
-        method: 'POST',
-        body: JSON.stringify({ roundIndex: roundIdx, answer, responseMs }),
-      });
+      };
+
+      if (match.isLocalOnly && match.localPairs?.[roundIdx]) {
+        const checked = validateAnswer(match.localPairs[roundIdx], answer);
+        const pts = checked.isCorrect ? (game?.scoringConfig.correct ?? 100) : 0;
+        res = {
+          isCorrect: checked.isCorrect,
+          pointsAwarded: pts,
+          correctValue: checked.canonicalExpected,
+        };
+      } else {
+        try {
+          res = await apiFetch<{
+            isCorrect: boolean;
+            pointsAwarded: number;
+            correctValue: string;
+            breakdown?: { totalScore: number };
+          }>(`/matches/${match.matchId}/submit`, {
+            method: 'POST',
+            body: JSON.stringify({ roundIndex: roundIdx, answer, responseMs }),
+          });
+        } catch {
+          if (match.localPairs?.[roundIdx]) {
+            const checked = validateAnswer(match.localPairs[roundIdx], answer);
+            const pts = checked.isCorrect ? (game?.scoringConfig.correct ?? 100) : 0;
+            res = {
+              isCorrect: checked.isCorrect,
+              pointsAwarded: pts,
+              correctValue: checked.canonicalExpected,
+            };
+          } else {
+            throw new Error('Submission failed');
+          }
+        }
+      }
 
       if (res.isCorrect) {
         sfxCorrect();
+        statsRef.current.correct += 1;
         setCorrectCount((c) => c + 1);
-        setStreak((s) => s + 1);
+        setStreak((s) => {
+          const ns = s + 1;
+          maxStreakRef.current = Math.max(maxStreakRef.current, ns);
+          return ns;
+        });
         setScore(res.breakdown?.totalScore ?? score + res.pointsAwarded);
         setFeedback({ ok: true, label: `+${res.pointsAwarded}` });
       } else {
         sfxWrong();
         setStreak(0);
-        if (answer === '__TIMEOUT__') setTimeoutCount((t) => t + 1);
-        else setWrongCount((w) => w + 1);
+        if (answer === '__TIMEOUT__') {
+          statsRef.current.timeout += 1;
+          setTimeoutCount((t) => t + 1);
+        } else {
+          statsRef.current.wrong += 1;
+          setWrongCount((w) => w + 1);
+        }
         setFeedback({
           ok: false,
           label: answer === '__TIMEOUT__' ? 'Time up' : `Expected ${res.correctValue}`,
@@ -350,7 +520,7 @@ export function GameArena({ match, user, onExit, onUserUpdated, onReplay }: Game
       setTimeout(() => {
         setBusy(false);
         if (isLast) {
-          const finalMyScore = res.breakdown?.totalScore ?? score;
+          const finalMyScore = res.breakdown?.totalScore ?? score + (res.isCorrect ? res.pointsAwarded : 0);
           const sparringWon =
             match.mode === 'sparring'
               ? question.kind === 'nim_turn'

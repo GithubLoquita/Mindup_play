@@ -23,5 +23,11 @@ npm run lint
 npm run test:engine
 ```
 
+## Deploy on Vercel (Frontend + Backend Together)
+Deploy this repository **once** to Vercel — no separate backend server or database setup is required:
+- `vercel.json` builds the Vite frontend into `dist/` and routes `/api/*` to the unified serverless Express backend at `api/index.ts`.
+- All 12 games, daily challenge, leaderboards, tournaments, achievements, and instant player progress work immediately **without login**.
+- Optionally provide `DATABASE_URL` (PostgreSQL) and `SESSION_SECRET` if you later want cloud account sync across devices.
+
 ## API Specification
 Live OpenAPI 3.1 summary is served at `/api/v1/openapi.json`.

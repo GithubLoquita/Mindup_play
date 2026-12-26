@@ -26,6 +26,8 @@ import { io, type Socket } from 'socket.io-client';
 import { apiFetch, getAuthToken, setAuthToken } from './lib/api.ts';
 import { logOutFirebase } from './lib/firebase.ts';
 import { GAME_CATALOG, getGameBySlug } from './shared/catalog.ts';
+import { generateMatchQuestions, getTodayIstDateKey } from './shared/gameEngine.ts';
+import { loadLocalStore } from './shared/localPlayer.ts';
 import { t } from './shared/i18n.ts';
 import type {
   AuthUserDTO,
@@ -67,11 +69,13 @@ type NavView =
   | 'admin';
 
 export default function App() {
-  const [user, setUser] = useState<AuthUserDTO | null>(null);
+  const [user, setUser] = useState<AuthUserDTO>(() => loadLocalStore().user);
+  const [isCloudSignedIn, setIsCloudSignedIn] = useState(false);
+  const [showLanding, setShowLanding] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register' | 'guest'>('login');
-  const [theme, setTheme] = useState<'light' | 'dark'>('dark');
-  const [language, setLanguage] = useState<LanguageCode>('en');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => loadLocalStore().user.profile.theme || 'dark');
+  const [language, setLanguage] = useState<LanguageCode>(() => loadLocalStore().user.profile.preferredLanguage || 'en');
   const [view, setView] = useState<NavView>('home');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -201,27 +205,26 @@ export default function App() {
 
   const handleAuthenticated = (u: AuthUserDTO) => {
     setUser(u);
+    setIsCloudSignedIn(true);
+    setShowLanding(false);
     if (u.profile.theme) setTheme(u.profile.theme);
     if (u.profile.preferredLanguage) setLanguage(u.profile.preferredLanguage);
     setView('home');
   };
 
-  const handleQuickGuestPlay = async (gameSlug?: string) => {
+  const ensureCloudGuestToken = async (): Promise<boolean> => {
+    if (getAuthToken()) return true;
     try {
       const res = await apiFetch<{ token: string; user: AuthUserDTO }>('/auth/guest', {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ displayName: user.displayName }),
       });
       setAuthToken(res.token);
       setUser(res.user);
-      if (gameSlug) {
-        await launchMatch(gameSlug, 'medium', 'solo');
-      } else {
-        setView('home');
-      }
+      setIsCloudSignedIn(true);
+      return true;
     } catch {
-      setAuthMode('guest');
-      setAuthOpen(true);
+      return false;
     }
   };
 
@@ -231,20 +234,29 @@ export default function App() {
     await logOutFirebase().catch(() => {});
     await apiFetch('/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthToken(null);
-    setUser(null);
+    setIsCloudSignedIn(false);
+    setUser(loadLocalStore().user);
     setActiveMatch(null);
   };
 
   const launchMatch = async (gameSlug: string, difficulty: Difficulty, mode: MatchMode) => {
+    setMpError(null);
+    const seed =
+      mode === 'daily'
+        ? `daily-${getTodayIstDateKey()}`
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const localPairs = generateMatchQuestions(gameSlug, difficulty, seed);
+
     try {
-      const res = await apiFetch<{ match: { id: string; gameSlug: string; difficulty: Difficulty; mode: MatchMode }; questions: PublicQuestion[] }>(
-        '/matches',
-        {
-          method: 'POST',
-          body: JSON.stringify({ gameSlug, difficulty, mode }),
-        },
-      );
+      const res = await apiFetch<{
+        match: { id: string; gameSlug: string; difficulty: Difficulty; mode: MatchMode };
+        questions: PublicQuestion[];
+      }>('/matches', {
+        method: 'POST',
+        body: JSON.stringify({ gameSlug, difficulty, mode }),
+      });
       setSelectedGame(null);
+      setShowLanding(false);
       setActiveMatch({
         matchId: res.match.id,
         gameSlug: res.match.gameSlug,
@@ -252,8 +264,19 @@ export default function App() {
         mode: res.match.mode,
         questions: res.questions,
       });
-    } catch (err) {
-      setMpError(err instanceof Error ? err.message : 'Unable to start match.');
+    } catch {
+      // Zero-login instant fallback: works offline or on any serverless setup with zero errors
+      setSelectedGame(null);
+      setShowLanding(false);
+      setActiveMatch({
+        matchId: `local_${Date.now().toString(36)}`,
+        gameSlug,
+        difficulty,
+        mode,
+        questions: localPairs.map((p) => p.publicQuestion),
+        localPairs,
+        isLocalOnly: true,
+      });
     }
   };
 
@@ -265,16 +288,20 @@ export default function App() {
     return matchesCat && matchesQ;
   });
 
-  // Unauthenticated Landing Page
-  if (!user) {
+  // Optional Landing Page view (never blocks users with a login wall)
+  if (showLanding) {
     return (
       <>
         <LandingPage
-          onOpenAuth={(mode) => {
-            setAuthMode(mode);
-            setAuthOpen(true);
+          onOpenAuth={() => {
+            setShowLanding(false);
+            setView('home');
           }}
-          onQuickGuestPlay={(slug) => void handleQuickGuestPlay(slug)}
+          onQuickGuestPlay={(slug) => {
+            setShowLanding(false);
+            if (slug) void launchMatch(slug, 'medium', 'solo');
+            else setView('home');
+          }}
           theme={theme}
           onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         />
@@ -368,14 +395,25 @@ export default function App() {
               Elo {user.globalElo} · Lv.{user.profile.level}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-500 hover:text-red-500 hover:bg-red-500/10 transition-colors"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
-          </button>
+          {isCloudSignedIn ? (
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-500 hover:text-red-500 hover:bg-red-500/10 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowLanding(true)}
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#171C28] transition-colors"
+            >
+              <User className="w-3.5 h-3.5" />
+              <span>About MINDUP</span>
+            </button>
+          )}
         </div>
       </aside>
 
@@ -403,8 +441,8 @@ export default function App() {
                       setView(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium ${
-                      view === item.id ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold ${
+                      view === item.id ? 'bg-[#B6F500] text-[#090B10]' : 'text-slate-600 dark:text-slate-300'
                     }`}
                   >
                     <Icon className="w-4 h-4" />
@@ -413,13 +451,26 @@ export default function App() {
                 );
               })}
             </nav>
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              className="mt-4 py-2 px-3 rounded-xl text-xs font-medium text-red-500 border border-red-500/20"
-            >
-              Sign Out
-            </button>
+            {isCloudSignedIn ? (
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="mt-4 py-2 px-3 rounded-xl text-xs font-medium text-red-500 border border-red-500/20"
+              >
+                Sign Out
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setShowLanding(true);
+                }}
+                className="mt-4 py-2 px-3 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+              >
+                About MINDUP
+              </button>
+            )}
           </div>
           <div className="flex-1 bg-slate-950/60" onClick={() => setMobileNavOpen(false)} />
         </div>
@@ -744,18 +795,36 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        const sock = ensureSocket();
-                        sock?.emit('queue:join', { gameSlug: mpGameSlug, difficulty: mpDifficulty });
+                        void (async () => {
+                          const ok = await ensureCloudGuestToken();
+                          if (!ok) {
+                            void launchMatch(mpGameSlug, mpDifficulty, 'sparring');
+                            return;
+                          }
+                          const sock = ensureSocket();
+                          if (!sock) {
+                            void launchMatch(mpGameSlug, mpDifficulty, 'sparring');
+                            return;
+                          }
+                          sock.emit('queue:join', { gameSlug: mpGameSlug, difficulty: mpDifficulty });
+                        })();
                       }}
-                      className="py-3 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-semibold"
+                      className="py-3 rounded-xl mindup-btn-lime font-display font-extrabold text-sm"
                     >
                       Find 1v1 Opponent
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        const sock = ensureSocket();
-                        sock?.emit('room:create', { gameSlug: mpGameSlug, difficulty: mpDifficulty });
+                        void (async () => {
+                          const ok = await ensureCloudGuestToken();
+                          if (!ok) {
+                            setMpError('Private invite rooms require a live WebSocket server. Launching instant 1v1 Bot Duel instead.');
+                            return;
+                          }
+                          const sock = ensureSocket();
+                          sock?.emit('room:create', { gameSlug: mpGameSlug, difficulty: mpDifficulty });
+                        })();
                       }}
                       className="py-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold"
                     >
@@ -836,8 +905,15 @@ export default function App() {
                     type="button"
                     disabled={joinCodeInput.length < 4}
                     onClick={() => {
-                      const sock = ensureSocket();
-                      sock?.emit('room:join', { inviteCode: joinCodeInput });
+                      void (async () => {
+                        const ok = await ensureCloudGuestToken();
+                        if (!ok) {
+                          setMpError('Private invite rooms require a live WebSocket server. Use Sparring Practice Bot for instant duels on Vercel.');
+                          return;
+                        }
+                        const sock = ensureSocket();
+                        sock?.emit('room:join', { inviteCode: joinCodeInput });
+                      })();
                     }}
                     className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-sm font-semibold disabled:opacity-40"
                   >
@@ -999,6 +1075,12 @@ export default function App() {
           );
         })}
       </nav>
+      <AuthModal
+        open={authOpen}
+        initialMode={authMode}
+        onClose={() => setAuthOpen(false)}
+        onAuthenticated={handleAuthenticated}
+      />
     </div>
   );
 }

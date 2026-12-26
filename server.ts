@@ -44,6 +44,7 @@ import {
   createRateLimiter,
   hashPassword,
   isInitialAdminEmail,
+  optionalAuth,
   requireAuth,
   requireRoles,
   signSessionToken,
@@ -499,7 +500,7 @@ api.post('/matches/:id/finish', requireAuth, async (req: AuthedRequest, res) => 
 // ========================
 // DAILY CHALLENGE
 // ========================
-api.get('/daily-challenges/today', requireAuth, async (req: AuthedRequest, res) => {
+api.get('/daily-challenges/today', optionalAuth, async (req: AuthedRequest, res) => {
   try {
     const todayKey = getTodayIstDateKey();
     const [dc] = await db
@@ -507,11 +508,15 @@ api.get('/daily-challenges/today', requireAuth, async (req: AuthedRequest, res) 
       .from(dailyChallenges)
       .where(eq(dailyChallenges.dateKey, todayKey))
       .limit(1);
-    const [progress] = await db
-      .select()
-      .from(userDailyProgress)
-      .where(and(eq(userDailyProgress.userId, req.auth!.userId), eq(userDailyProgress.dateKey, todayKey)))
-      .limit(1);
+    let progress = { completed: false, score: 0 };
+    if (req.auth?.userId) {
+      const [p] = await db
+        .select()
+        .from(userDailyProgress)
+        .where(and(eq(userDailyProgress.userId, req.auth.userId), eq(userDailyProgress.dateKey, todayKey)))
+        .limit(1);
+      if (p) progress = { completed: p.completed, score: p.score };
+    }
     const workout = GAME_CATALOG.slice(0, 3).map((g) => ({
       slug: g.slug,
       name: g.name,
@@ -527,7 +532,7 @@ api.get('/daily-challenges/today', requireAuth, async (req: AuthedRequest, res) 
         bonusXp: 220,
         bonusCoins: 110,
       },
-      progress: progress ?? { completed: false, score: 0 },
+      progress,
       workout,
     });
   } catch (err) {
@@ -684,13 +689,16 @@ api.post('/tournaments/:id/join', requireAuth, async (req: AuthedRequest, res) =
 // ========================
 // ACHIEVEMENTS & NOTIFICATIONS
 // ========================
-api.get('/achievements', requireAuth, async (req: AuthedRequest, res) => {
+api.get('/achievements', optionalAuth, async (req: AuthedRequest, res) => {
   const catalog = await db.select().from(achievements);
-  const unlocked = await db
-    .select()
-    .from(userAchievements)
-    .where(eq(userAchievements.userId, req.auth!.userId));
-  const unlockedMap = new Map(unlocked.map((u) => [u.achievementCode, u.unlockedAt]));
+  let unlockedMap = new Map<string, Date | null>();
+  if (req.auth?.userId) {
+    const unlocked = await db
+      .select()
+      .from(userAchievements)
+      .where(eq(userAchievements.userId, req.auth.userId));
+    unlockedMap = new Map(unlocked.map((u) => [u.achievementCode, u.unlockedAt]));
+  }
   res.json({
     achievements: catalog.map((a) => ({
       ...a,

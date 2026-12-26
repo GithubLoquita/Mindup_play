@@ -174,6 +174,20 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
   }
 }
 
+export async function optionalAuth(req: AuthedRequest, _res: Response, next: NextFunction): Promise<void> {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    try {
+      const ctx = await resolveBearerToken(token);
+      if (ctx && ctx.userId) req.auth = ctx;
+    } catch {
+      // Proceed unauthenticated for public routes
+    }
+  }
+  next();
+}
+
 export function requireRoles(allowed: UserRole[]) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.auth) {

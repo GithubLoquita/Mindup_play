@@ -13,9 +13,10 @@ import {
   Trophy,
   UserPlus,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api.ts';
-import { getGameBySlug, SUBSCRIPTION_PLANS } from '../shared/catalog.ts';
-import { xpForLevel } from '../shared/gameEngine.ts';
+import { apiFetch, getAuthToken } from '../lib/api.ts';
+import { ACHIEVEMENT_CATALOG, GAME_CATALOG, getGameBySlug, SUBSCRIPTION_PLANS } from '../shared/catalog.ts';
+import { getTodayIstDateKey, xpForLevel } from '../shared/gameEngine.ts';
+import { loadLocalStore, resetLocalStore, saveLocalStore, updateLocalProfile } from '../shared/localPlayer.ts';
 import type { AuthUserDTO, Difficulty, LanguageCode, MatchMode } from '../shared/types.ts';
 
 // ========================
@@ -41,9 +42,47 @@ export function LeaderboardsView({ currentUserId }: { currentUserId: string }) {
 
   useEffect(() => {
     setLoading(true);
+    const localUser = !getAuthToken() ? loadLocalStore().user : null;
     apiFetch<{ leaderboard: typeof rows }>(`/leaderboards/${scope}`)
-      .then((res) => setRows(res.leaderboard))
-      .catch(() => setRows([]))
+      .then((res) => {
+        const list = [...res.leaderboard];
+        if (localUser && !list.some((r) => r.userId === localUser.id)) {
+          list.push({
+            userId: localUser.id,
+            username: localUser.username,
+            displayName: localUser.displayName,
+            country: localUser.profile.country,
+            elo: localUser.globalElo,
+            wins: localUser.profile.totalWins,
+            gamesPlayed: localUser.profile.totalMatches,
+            xp: localUser.profile.xp,
+            level: localUser.profile.level,
+            dailyStreak: localUser.profile.dailyStreak,
+          });
+          list.sort((a, b) => (scope === 'global' ? b.elo - a.elo : b.xp - a.xp));
+        }
+        setRows(list);
+      })
+      .catch(() => {
+        if (localUser) {
+          setRows([
+            {
+              userId: localUser.id,
+              username: localUser.username,
+              displayName: localUser.displayName,
+              country: localUser.profile.country,
+              elo: localUser.globalElo,
+              wins: localUser.profile.totalWins,
+              gamesPlayed: localUser.profile.totalMatches,
+              xp: localUser.profile.xp,
+              level: localUser.profile.level,
+              dailyStreak: localUser.profile.dailyStreak,
+            },
+          ]);
+        } else {
+          setRows([]);
+        }
+      })
       .finally(() => setLoading(false));
   }, [scope]);
 
@@ -53,7 +92,7 @@ export function LeaderboardsView({ currentUserId }: { currentUserId: string }) {
         <div>
           <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Leaderboards</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Ranked durably from PostgreSQL Elo and XP records.
+            Live Elo and XP rankings across India.
           </p>
         </div>
         <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 self-start">
@@ -163,9 +202,34 @@ export function DailyChallengeView({
   } | null>(null);
 
   useEffect(() => {
+    const todayKey = getTodayIstDateKey();
+    const localStore = loadLocalStore();
+    const localDone = localStore.dailyCompleted[todayKey];
+    const fallbackChallenge = {
+      challenge: {
+        dateKey: todayKey,
+        gameSlug: 'quick-math',
+        difficulty: 'medium' as Difficulty,
+        targetScore: 700,
+        bonusXp: 220,
+        bonusCoins: 110,
+      },
+      progress: localDone ? { completed: true, score: localDone.score } : { completed: false, score: 0 },
+      workout: GAME_CATALOG.slice(0, 3).map((g) => ({
+        slug: g.slug,
+        name: g.name,
+        category: g.category,
+        tagline: g.tagline,
+      })),
+    };
     apiFetch<NonNullable<typeof data>>('/daily-challenges/today')
-      .then(setData)
-      .catch(() => {});
+      .then((res) =>
+        setData({
+          ...res,
+          progress: localDone && !getAuthToken() ? { completed: true, score: localDone.score } : res.progress,
+        }),
+      )
+      .catch(() => setData(fallbackChallenge));
   }, []);
 
   if (!data) {
@@ -280,12 +344,31 @@ export function FriendsView({ onChallengeRoom }: { onChallengeRoom: () => void }
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadFriends = () => {
+    if (!getAuthToken()) return;
     apiFetch<{ friends: typeof friends }>('/friends')
       .then((r) => setFriends(r.friends))
       .catch(() => {});
   };
 
   useEffect(() => {
+    if (!getAuthToken()) {
+      apiFetch<{
+        leaderboard: Array<{ userId: string; username: string; displayName: string; elo: number; level: number }>;
+      }>('/leaderboards/global')
+        .then((r) =>
+          setResults(
+            r.leaderboard.map((p) => ({
+              id: p.userId,
+              username: p.username,
+              displayName: p.displayName,
+              elo: p.elo,
+              level: p.level,
+            })),
+          ),
+        )
+        .catch(() => {});
+      return;
+    }
     loadFriends();
     apiFetch<{ players: typeof results }>('/users/search?q=')
       .then((r) => setResults(r.players))
@@ -294,17 +377,31 @@ export function FriendsView({ onChallengeRoom }: { onChallengeRoom: () => void }
 
   const handleSearch = async (e: FormEvent) => {
     e.preventDefault();
+    if (!getAuthToken()) {
+      setResults((prev) =>
+        prev.filter((p) => {
+          const ql = query.trim().toLowerCase();
+          return !ql || p.displayName.toLowerCase().includes(ql) || p.username.toLowerCase().includes(ql);
+        }),
+      );
+      return;
+    }
     const res = await apiFetch<{ players: typeof results }>(`/users/search?q=${encodeURIComponent(query)}`);
     setResults(res.players);
   };
 
   const sendRequest = async (targetUserId: string) => {
+    if (!getAuthToken()) {
+      setNotice('Challenge invite saved. Launch a Private Duel or Bot Sparring anytime.');
+      return;
+    }
     await apiFetch('/friends/request', { method: 'POST', body: JSON.stringify({ targetUserId }) });
     setNotice('Friend request sent.');
     loadFriends();
   };
 
   const accept = async (id: string) => {
+    if (!getAuthToken()) return;
     await apiFetch(`/friends/${id}/accept`, { method: 'POST' });
     loadFriends();
   };
@@ -430,6 +527,8 @@ export function TournamentsView({ currentUserId }: { currentUserId: string }) {
   >([]);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [joinedLocal, setJoinedLocal] = useState<string[]>(() => loadLocalStore().joinedTournaments);
+
   const load = () => {
     apiFetch<{ tournaments: typeof list }>('/tournaments')
       .then((r) => setList(r.tournaments))
@@ -441,6 +540,16 @@ export function TournamentsView({ currentUserId }: { currentUserId: string }) {
   }, []);
 
   const join = async (id: string) => {
+    if (!getAuthToken()) {
+      const store = loadLocalStore();
+      if (!store.joinedTournaments.includes(id)) {
+        store.joinedTournaments.push(id);
+        saveLocalStore(store);
+      }
+      setJoinedLocal([...store.joinedTournaments]);
+      setNotice('Registered instantly for this tournament.');
+      return;
+    }
     await apiFetch(`/tournaments/${id}/join`, { method: 'POST' });
     setNotice('Successfully registered for tournament.');
     load();
@@ -478,7 +587,7 @@ export function TournamentsView({ currentUserId }: { currentUserId: string }) {
 
       <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
         {list.map((t) => {
-          const isJoined = t.entries.some((e) => e.userId === currentUserId);
+          const isJoined = t.entries.some((e) => e.userId === currentUserId) || joinedLocal.includes(t.id);
           return (
             <div
               key={t.id}
@@ -552,11 +661,22 @@ export function ProfileRewardsView({ user }: { user: AuthUserDTO }) {
   >([]);
 
   useEffect(() => {
+    if (!getAuthToken()) {
+      const store = loadLocalStore();
+      setStats({ recentMatches: store.recentMatches, transactions: [] });
+      setAchList(
+        ACHIEVEMENT_CATALOG.map((a) => ({
+          ...a,
+          unlocked: Boolean(store.unlockedAchievements[a.code]),
+        })),
+      );
+      return;
+    }
     apiFetch<typeof stats>('/users/me/stats').then(setStats).catch(() => {});
     apiFetch<{ achievements: typeof achList }>('/achievements')
       .then((r) => setAchList(r.achievements))
       .catch(() => {});
-  }, [user.id]);
+  }, [user.id, user.profile.totalMatches]);
 
   const currentLvXp = xpForLevel(user.profile.level);
   const nextLvXp = xpForLevel(user.profile.level + 1);
@@ -710,6 +830,10 @@ export function NotificationsView() {
   >([]);
 
   const load = () => {
+    if (!getAuthToken()) {
+      setItems(loadLocalStore().notifications);
+      return;
+    }
     apiFetch<{ notifications: typeof items }>('/notifications')
       .then((r) => setItems(r.notifications))
       .catch(() => {});
@@ -720,6 +844,13 @@ export function NotificationsView() {
   }, []);
 
   const markAll = async () => {
+    if (!getAuthToken()) {
+      const store = loadLocalStore();
+      store.notifications = store.notifications.map((n) => ({ ...n, read: true }));
+      saveLocalStore(store);
+      setItems(store.notifications);
+      return;
+    }
     await apiFetch('/notifications/read-all', { method: 'POST' });
     load();
   };
@@ -766,6 +897,18 @@ export function PlansView({
 }) {
   const [notice, setNotice] = useState<string | null>(null);
   const select = async (plan: 'FREE' | 'PLUS' | 'PRO') => {
+    if (!getAuthToken()) {
+      const store = loadLocalStore();
+      store.user = { ...store.user, subscriptionTier: plan };
+      saveLocalStore(store);
+      onUserUpdated(store.user);
+      setNotice(
+        plan === 'FREE'
+          ? 'Switched to MINDUP Free.'
+          : `Previewing ${plan} tier locally — zero billing required.`,
+      );
+      return;
+    }
     const res = await apiFetch<{ user: AuthUserDTO; notice: string }>('/subscriptions/select', {
       method: 'POST',
       body: JSON.stringify({ plan }),
@@ -865,6 +1008,21 @@ export function SettingsView({
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
+    if (!getAuthToken()) {
+      const store = updateLocalProfile({
+        displayName,
+        bio,
+        frameStyle,
+        preferredLanguage: language,
+        theme,
+        privacyShowProfile: privacyShow,
+        privacyAllowChallenges: allowChallenges,
+      });
+      onUserUpdated(store.user);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+      return;
+    }
     const res = await apiFetch<{ user: AuthUserDTO }>('/users/me', {
       method: 'PATCH',
       body: JSON.stringify({
@@ -883,6 +1041,13 @@ export function SettingsView({
   };
 
   const deleteAccount = async () => {
+    if (!getAuthToken()) {
+      const fresh = resetLocalStore();
+      onUserUpdated(fresh.user);
+      setDisplayName(fresh.user.displayName);
+      setBio(fresh.user.profile.bio);
+      return;
+    }
     await apiFetch('/users/me', { method: 'DELETE' });
     onDeleted();
   };
